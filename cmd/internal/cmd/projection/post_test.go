@@ -355,3 +355,105 @@ func TestRestoreRefDescriptionsAppliesDeprecations(t *testing.T) {
 		t.Errorf("notDeprecated.Description = %q, want %q", notDep.Value.Description, "Active field")
 	}
 }
+
+func TestPostErrorsWithoutConvertedDocument(t *testing.T) {
+	c := &Converter{}
+	if err := c.Post(); err == nil || !strings.Contains(err.Error(), "convert a CUE package") {
+		t.Fatalf("Post() err = %v, want convert-before-postprocessing error", err)
+	}
+}
+
+func TestTypedResolvedErrorsAndNestedAllOf(t *testing.T) {
+	t.Run("cyclic allOf chain", func(t *testing.T) {
+		schemas := openapi3.Schemas{
+			"Alpha": val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{ref("Beta")}}),
+			"Beta":  val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{ref("Alpha")}}),
+		}
+		_, _, err := typedResolved("Alpha", schemas, map[string]bool{})
+		if err == nil || !strings.Contains(err.Error(), "cyclic allOf chain through Alpha") {
+			t.Fatalf("err = %v, want cyclic allOf chain through Alpha", err)
+		}
+	})
+
+	t.Run("unknown schema reference", func(t *testing.T) {
+		schemas := openapi3.Schemas{
+			"Alpha": val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{ref("Missing")}}),
+		}
+		_, _, err := typedResolved("Alpha", schemas, map[string]bool{})
+		if err == nil || !strings.Contains(err.Error(), "unknown schema Missing") {
+			t.Fatalf("err = %v, want unknown schema Missing", err)
+		}
+	})
+
+	t.Run("merges nested ref and inline allOf constraints", func(t *testing.T) {
+		baseProp := val(&openapi3.Schema{Type: &openapi3.Types{"string"}})
+		childProp := val(&openapi3.Schema{Type: &openapi3.Types{"string"}, MinLength: 2})
+		schemas := openapi3.Schemas{
+			"Base": val(&openapi3.Schema{
+				Properties: openapi3.Schemas{"id": baseProp, "shared": baseProp},
+				Required:   []string{"id"},
+			}),
+			"Middle": val(&openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{
+					ref("Base"),
+					val(&openapi3.Schema{
+						Properties: openapi3.Schemas{"kind": childProp},
+						Required:   []string{"kind"},
+					}),
+				},
+			}),
+			"Leaf": val(&openapi3.Schema{
+				AllOf: openapi3.SchemaRefs{ref("Middle")},
+				Properties: openapi3.Schemas{
+					"shared": childProp,
+				},
+				Required: []string{"shared"},
+			}),
+		}
+		props, req, err := typedResolved("Leaf", schemas, map[string]bool{})
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if props["id"] != baseProp || props["kind"] != childProp || props["shared"] != childProp {
+			t.Fatalf("unexpected merged properties: %+v", props)
+		}
+		for _, field := range []string{"id", "kind", "shared"} {
+			if !req[field] {
+				t.Errorf("expected %q to be required", field)
+			}
+		}
+	})
+}
+
+func TestStripExclusivity(t *testing.T) {
+	notClause := val(&openapi3.Schema{
+		Not: val(&openapi3.Schema{
+			AnyOf: openapi3.SchemaRefs{val(&openapi3.Schema{Required: []string{"source"}})},
+		}),
+	})
+	positive := val(&openapi3.Schema{Required: []string{"payload"}})
+
+	t.Run("unwraps single remaining branch", func(t *testing.T) {
+		branch := val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{positive, notClause}})
+		got := stripExclusivity(branch)
+		if got != positive {
+			t.Fatalf("got %+v, want positive branch %+v", got, positive)
+		}
+	})
+
+	t.Run("keeps remaining allOf when multiple branches stay", func(t *testing.T) {
+		extra := val(&openapi3.Schema{Required: []string{"digest"}})
+		branch := val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{positive, notClause, extra}})
+		got := stripExclusivity(branch)
+		if got != branch || len(got.Value.AllOf) != 2 {
+			t.Fatalf("expected 2 remaining branches in allOf, got %+v", got)
+		}
+	})
+
+	t.Run("leaves branch without exclusivity untouched", func(t *testing.T) {
+		branch := val(&openapi3.Schema{AllOf: openapi3.SchemaRefs{positive}})
+		if got := stripExclusivity(branch); got != branch {
+			t.Fatalf("expected branch unchanged")
+		}
+	})
+}

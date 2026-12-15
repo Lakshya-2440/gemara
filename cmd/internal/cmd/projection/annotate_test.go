@@ -250,3 +250,85 @@ func TestDefinitionFormatsFromGemaraAttributes(t *testing.T) {
 		t.Error("Plain has no @gemara(format=...), but a format was recorded")
 	}
 }
+
+func TestParseGemaraDirectiveValidation(t *testing.T) {
+	cases := []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{
+			name:    "empty argument value",
+			src:     `package p` + "\n" + `x: _ @gemara(status="")`,
+			wantErr: `requires a value`,
+		},
+		{
+			name:    "duplicate status",
+			src:     `package p` + "\n" + `x: _ @gemara(status="stable", status="experimental")`,
+			wantErr: `duplicate "status" argument`,
+		},
+		{
+			name:    "duplicate format",
+			src:     `package p` + "\n" + `x: _ @gemara(format="date-time", format="uri")`,
+			wantErr: `duplicate "format" argument`,
+		},
+		{
+			name:    "duplicate default",
+			src:     `package p` + "\n" + `x: _ @gemara(default="a", default="b")`,
+			wantErr: `duplicate "default" argument`,
+		},
+		{
+			name:    "unknown argument",
+			src:     `package p` + "\n" + `x: _ @gemara(scope="public")`,
+			wantErr: `unknown argument "scope"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := mustValue(t, tc.src)
+			attr := v.LookupPath(cue.MakePath(cue.Str("x"))).Attribute("gemara")
+			_, err := parseGemaraDirective(attr)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("parseGemaraDirective() err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestScalarDefaultKinds(t *testing.T) {
+	v := mustValue(t, `package p
+b: true
+s: "Active"
+i: 42
+f: 1.5
+obj: {a: 1}
+arr: [1, 2]
+`)
+	cases := []struct {
+		field  string
+		want   any
+		wantOK bool
+	}{
+		{"b", true, true},
+		{"s", "Active", true},
+		{"i", int64(42), true},
+		{"f", float64(1.5), true},
+		{"obj", nil, false},
+		{"arr", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			got, ok, err := scalarDefault(v.LookupPath(cue.MakePath(cue.Str(tc.field))))
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %t, want %t", ok, tc.wantOK)
+			}
+			if got != tc.want {
+				t.Fatalf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+}
